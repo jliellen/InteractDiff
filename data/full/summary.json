@@ -1,0 +1,99 @@
+{
+  "input": {
+    "assignment_rows_processed": 25920000,
+    "assignment_rows_skipped": 0,
+    "assignments_file": "pr_quadtree_assignments.csv.gz",
+    "first_timestamp": "2019-07-08T00:00:00",
+    "last_timestamp": "2019-08-06T23:55:00",
+    "source_quadtree_summary": {
+      "agent_state_sources": [
+        "AgentStateTable-*.tsv.zip",
+        "AgentStateTable.tsv"
+      ],
+      "input": {
+        "first_timestamp": "2019-07-08T00:00:00",
+        "last_timestamp": "2019-08-06T23:55:00",
+        "raw_bounds": {
+          "max_x": 750891.7447599128,
+          "max_y": 3752832.582618475,
+          "min_x": 727494.5411107152,
+          "min_y": 3726269.726520922
+        },
+        "rows": 25920000,
+        "timestamps": 8640
+      },
+      "output": {
+        "assignments": 25920000,
+        "assignments_file": "pr_quadtree_assignments.csv.gz",
+        "nodes": 38753,
+        "nodes_file": "pr_quadtree_nodes.csv.gz",
+        "trees": 1
+      },
+      "output_dir": "derived_pr_quadtree",
+      "processing": {
+        "gzip_csv": true,
+        "max_timestamps": null,
+        "write_assignments": true
+      },
+      "quadtree": {
+        "build_mode": "unique_coords",
+        "capacity": 4,
+        "max_depth": 14,
+        "max_leaf_points": 8,
+        "max_observed_depth": 14,
+        "quadrant_digits": {
+          "0": "southwest",
+          "1": "southeast",
+          "2": "northwest",
+          "3": "northeast"
+        },
+        "root_bounds": {
+          "max_x": 752501.133840188,
+          "max_y": 3752859.1454745727,
+          "min_x": 725885.1520304399,
+          "min_y": 3726243.1636648243
+        },
+        "scope": "full_window",
+        "type": "point-region"
+      },
+      "source_log_dir": "logs",
+      "tree_build": {
+        "inserted_points": 42156,
+        "mode": "unique_coords",
+        "scanned_snapshots": 25920000,
+        "skipped_duplicate_snapshots": 25877844,
+        "unique_coordinates": 42156
+      },
+      "usable_window": {
+        "end": "2019-08-07T00:00:00",
+        "keep_days": 30,
+        "skip_days": 7,
+        "start": "2019-07-08T00:00:00"
+      }
+    },
+    "timestamps": 8640
+  },
+  "output": {
+    "agents": 3000,
+    "cell_runs": 1287626,
+    "cell_runs_file": "trajectory_cell_runs.csv.gz",
+    "cell_vocabulary_file": "cell_vocabulary.csv",
+    "cells": 18485,
+    "output_dir": "data/full",
+    "sqlite_file": null,
+    "trajectories": 3000,
+    "trajectories_file": "trajectories.csv.gz",
+    "trajectory_observations_max": 8640,
+    "trajectory_observations_min": 8640
+  },
+  "parameters": {
+    "gzip_csv": true,
+    "home_mode": "AtHome",
+    "max_rows": null,
+    "segment_mode": "full",
+    "sequence_format": "both",
+    "sqlite": false,
+    "window_end": "2019-08-07T00:00:00",
+    "window_start": "2019-07-08T00:00:00"
+  }
+}

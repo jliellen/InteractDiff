@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+outputs/
+*.pt
+*.pth
+*.log
+data/raw_run/
+data/cell_trajectories/
