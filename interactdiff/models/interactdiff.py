@@ -32,6 +32,8 @@ class EventMaskedDiffusionModel(nn.Module):
         lambda_remain: float = 1.0,
         use_causal_future_decoder: bool = False,
         use_time: bool = True,
+        use_eos: bool = True,
+        sampling_strategy: str = "confidence_unmask",
     ):
         super().__init__()
         self.num_cells = int(num_cells)
@@ -42,11 +44,15 @@ class EventMaskedDiffusionModel(nn.Module):
         self.diffusion_steps = int(diffusion_steps)
         self.pad_cell_id = int(pad_cell_id)
         self.mask_cell_id = int(mask_cell_id if mask_cell_id is not None else num_cells - 1)
-        self.mask_duration_id = int(mask_duration_id if mask_duration_id is not None else num_duration_bins - 1)
+        self.mask_duration_id = int(mask_duration_id if mask_duration_id is not None else num_duration_bins)
         self.lambda_dur = float(lambda_dur)
         self.lambda_remain = float(lambda_remain)
         self.use_causal_future_decoder = bool(use_causal_future_decoder)
         self.use_time = bool(use_time)
+        self.use_eos = bool(use_eos)
+        self.sampling_strategy = str(sampling_strategy)
+        if self.sampling_strategy not in {"confidence_unmask", "legacy_full_refine"}:
+            raise ValueError("sampling_strategy must be confidence_unmask or legacy_full_refine")
         self.encoder = EventHistoryEncoder(
             num_cells=num_cells,
             num_duration_bins=num_duration_bins,
@@ -68,6 +74,7 @@ class EventMaskedDiffusionModel(nn.Module):
             num_cells=num_cells,
             num_duration_bins=num_duration_bins,
             future_event_slots=future_event_slots,
+            num_duration_input_tokens=max(num_duration_bins, self.mask_duration_id + 1),
             diffusion_steps=diffusion_steps,
             d_model=d_model,
             n_heads=n_heads,
@@ -80,19 +87,32 @@ class EventMaskedDiffusionModel(nn.Module):
     def mask_probability(self, diffusion_step: torch.Tensor) -> torch.Tensor:
         return diffusion_step.float().clamp_min(1.0) / float(max(1, self.diffusion_steps))
 
+    def prediction_mask(self, valid_event_mask: torch.Tensor) -> torch.Tensor:
+        """Positions modeled by diffusion: valid events plus one EOS token."""
+        valid_event_mask = valid_event_mask.bool()
+        if not self.use_eos:
+            return valid_event_mask
+        prediction_mask = valid_event_mask.clone()
+        event_counts = valid_event_mask.sum(dim=1)
+        has_eos = event_counts < self.future_event_slots
+        if has_eos.any():
+            rows = torch.arange(valid_event_mask.shape[0], device=valid_event_mask.device)[has_eos]
+            prediction_mask[rows, event_counts[has_eos]] = True
+        return prediction_mask
+
     def corrupt(
         self,
         cells: torch.Tensor,
         duration_bins: torch.Tensor,
-        valid_mask: torch.Tensor,
+        prediction_mask: torch.Tensor,
         diffusion_step: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         prob = self.mask_probability(diffusion_step).view(-1, 1)
-        random_mask = torch.rand_like(cells.float()).lt(prob) & valid_mask
-        any_valid = valid_mask.any(dim=1)
+        random_mask = torch.rand_like(cells.float()).lt(prob) & prediction_mask
+        any_valid = prediction_mask.any(dim=1)
         needs_mask = any_valid & ~random_mask.any(dim=1)
         if needs_mask.any():
-            first_valid = valid_mask.float().argmax(dim=1)
+            first_valid = prediction_mask.float().argmax(dim=1)
             random_mask[needs_mask, first_valid[needs_mask]] = True
         noisy_cells = cells.clone()
         noisy_durations = duration_bins.clone()
@@ -141,10 +161,12 @@ class EventMaskedDiffusionModel(nn.Module):
                 (batch_size,),
                 device=future_departure_event_cells.device,
             )
-        noisy_cells, noisy_durations, loss_mask = self.corrupt(
+        valid_event_mask = future_departure_event_mask.bool()
+        prediction_mask = self.prediction_mask(valid_event_mask)
+        noisy_cells, noisy_durations, cell_loss_mask = self.corrupt(
             future_departure_event_cells,
             future_departure_event_duration_bins,
-            future_departure_event_mask.bool(),
+            prediction_mask,
             diffusion_step,
         )
         denoised = self.denoiser(
@@ -158,14 +180,20 @@ class EventMaskedDiffusionModel(nn.Module):
         )
         cell_logits = denoised["cell_logits"]
         duration_logits = denoised["duration_logits"]
-        if loss_mask.any():
-            loss_cell = F.cross_entropy(cell_logits[loss_mask], future_departure_event_cells[loss_mask])
-            loss_duration = F.cross_entropy(
-                duration_logits[loss_mask],
-                future_departure_event_duration_bins[loss_mask],
+        duration_loss_mask = cell_loss_mask & valid_event_mask
+        if cell_loss_mask.any():
+            loss_cell = F.cross_entropy(
+                cell_logits[cell_loss_mask],
+                future_departure_event_cells[cell_loss_mask],
             )
         else:
             loss_cell = cell_logits.sum() * 0.0
+        if duration_loss_mask.any():
+            loss_duration = F.cross_entropy(
+                duration_logits[duration_loss_mask],
+                future_departure_event_duration_bins[duration_loss_mask],
+            )
+        else:
             loss_duration = duration_logits.sum() * 0.0
         loss = loss_cell + self.lambda_dur * loss_duration + self.lambda_remain * loss_remain
         metrics = self._metrics(
@@ -239,6 +267,7 @@ class EventMaskedDiffusionModel(nn.Module):
             "loss_remain": float(loss_remain.detach().cpu()),
             "loss_cell": float(loss_cell.detach().cpu()),
             "loss_duration": float(loss_duration.detach().cpu()),
+            "remaining_acc": float((remaining_pred == remaining_target).float().mean().detach().cpu()),
             "remaining_mae_steps": float(remain_mae.detach().cpu()),
             "cell_acc": float(cell_acc.detach().cpu()),
             "duration_acc": float(duration_acc.detach().cpu()),
@@ -251,6 +280,7 @@ class EventMaskedDiffusionModel(nn.Module):
         batch: dict,
         candidate_masks: torch.Tensor | None = None,
         denoise_steps: int | None = None,
+        return_event_tokens: bool = False,
     ) -> dict:
         self.eval()
         device = next(self.parameters()).device
@@ -269,6 +299,38 @@ class EventMaskedDiffusionModel(nn.Module):
         remaining_classes = remaining_logits.argmax(dim=-1)
         remaining_steps = self._remaining_class_to_steps(remaining_classes).clamp_min(0)
         batch_size = current_cell.shape[0]
+        if self.sampling_strategy == "legacy_full_refine":
+            cells, durations = self._legacy_full_refine(
+                encoded,
+                batch_size,
+                candidate_masks,
+                denoise_steps,
+            )
+        else:
+            cells, durations = self._confidence_unmask(
+                encoded,
+                batch_size,
+                candidate_masks,
+                denoise_steps,
+            )
+        dense_predictions, departure_predictions = self._expand_predictions(
+            current_cell,
+            remaining_steps,
+            cells,
+            durations,
+        )
+        result = {
+            "predicted_remaining_current_dwell_steps": remaining_steps.detach().cpu(),
+            "predicted_remaining_current_dwell_classes": remaining_classes.detach().cpu(),
+            "predicted_departure_events": departure_predictions,
+            "predicted_dense_cells": torch.tensor(dense_predictions, dtype=torch.long),
+        }
+        if return_event_tokens:
+            result["event_cell_tokens"] = cells.detach().cpu()
+            result["event_duration_tokens"] = durations.detach().cpu()
+        return result
+
+    def _initial_noisy_future(self, batch_size: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
         cells = torch.full(
             (batch_size, self.future_event_slots),
             self.mask_cell_id,
@@ -281,6 +343,34 @@ class EventMaskedDiffusionModel(nn.Module):
             dtype=torch.long,
             device=device,
         )
+        return cells, durations
+
+    def _cell_logits_for_sampling(
+        self,
+        logits: torch.Tensor,
+        candidate_masks: torch.Tensor | None,
+    ) -> torch.Tensor:
+        logits = logits.clone()
+        logits[..., self.mask_cell_id] = -1e9
+        if not self.use_eos:
+            logits[..., self.pad_cell_id] = -1e9
+        if candidate_masks is not None:
+            allowed = candidate_masks.to(logits.device).bool().clone()
+            if self.use_eos:
+                allowed[..., self.pad_cell_id] = True
+            allowed[..., self.mask_cell_id] = False
+            logits = logits.masked_fill(~allowed, -1e9)
+        return logits
+
+    def _legacy_full_refine(
+        self,
+        encoded: dict,
+        batch_size: int,
+        candidate_masks: torch.Tensor | None,
+        denoise_steps: int | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        device = encoded["history_hidden"].device
+        cells, durations = self._initial_noisy_future(batch_size, device)
         steps = denoise_steps or self.diffusion_steps
         for step in range(steps, 0, -1):
             diffusion_step = torch.full((batch_size,), step, dtype=torch.long, device=device)
@@ -293,25 +383,109 @@ class EventMaskedDiffusionModel(nn.Module):
                 encoded["current_state_embedding"],
                 history_padding_mask=encoded["history_padding_mask"],
             )
-            cell_logits = out["cell_logits"].clone()
-            cell_logits[..., self.pad_cell_id] = -1e9
-            cell_logits[..., self.mask_cell_id] = -1e9
-            if candidate_masks is not None:
-                cm = candidate_masks.to(device).bool()
-                cell_logits = cell_logits.masked_fill(~cm, -1e9)
+            cell_logits = self._cell_logits_for_sampling(out["cell_logits"], candidate_masks)
             cells = cell_logits.argmax(dim=-1)
             durations = out["duration_logits"].argmax(dim=-1).clamp_min(1)
+            durations = torch.where(cells.eq(self.pad_cell_id), torch.zeros_like(durations), durations)
+        return cells, durations
+
+    def _confidence_unmask(
+        self,
+        encoded: dict,
+        batch_size: int,
+        candidate_masks: torch.Tensor | None,
+        denoise_steps: int | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        device = encoded["history_hidden"].device
+        cells, durations = self._initial_noisy_future(batch_size, device)
+        num_iterations = max(1, int(denoise_steps or self.diffusion_steps))
+        for iteration in range(num_iterations, 0, -1):
+            target_mask_count = (
+                (iteration - 1) * self.future_event_slots // num_iterations
+            )
+            unknown = cells.eq(self.mask_cell_id)
+            reveal_counts = (unknown.sum(dim=1) - target_mask_count).clamp_min(0)
+            if not reveal_counts.any():
+                continue
+            diffusion_value = max(
+                1,
+                (iteration * self.diffusion_steps + num_iterations - 1) // num_iterations,
+            )
+            diffusion_step = torch.full(
+                (batch_size,),
+                diffusion_value,
+                dtype=torch.long,
+                device=device,
+            )
+            out = self.denoiser(
+                cells,
+                durations,
+                diffusion_step,
+                encoded["history_hidden"],
+                encoded["history_pooled"],
+                encoded["current_state_embedding"],
+                history_padding_mask=encoded["history_padding_mask"],
+            )
+            cell_logits = self._cell_logits_for_sampling(out["cell_logits"], candidate_masks)
+            predicted_cells = cell_logits.argmax(dim=-1)
+            predicted_durations = out["duration_logits"].argmax(dim=-1).clamp_min(1)
+            predicted_durations = torch.where(
+                predicted_cells.eq(self.pad_cell_id),
+                torch.zeros_like(predicted_durations),
+                predicted_durations,
+            )
+            confidence = cell_logits.amax(dim=-1) - torch.logsumexp(cell_logits, dim=-1)
+            ranked_positions = confidence.masked_fill(~unknown, float("-inf")).argsort(
+                dim=1,
+                descending=True,
+            )
+            ranks = torch.empty_like(ranked_positions)
+            ranks.scatter_(
+                1,
+                ranked_positions,
+                torch.arange(self.future_event_slots, device=device).expand(batch_size, -1),
+            )
+            reveal = unknown & ranks.lt(reveal_counts.unsqueeze(1))
+            cells = torch.where(reveal, predicted_cells, cells)
+            durations = torch.where(reveal, predicted_durations, durations)
+
+            positions = torch.arange(self.future_event_slots, device=device).unsqueeze(0)
+            eos_positions = torch.where(
+                cells.eq(self.pad_cell_id),
+                positions,
+                self.future_event_slots,
+            )
+            first_eos = eos_positions.amin(dim=1, keepdim=True)
+            at_or_after_eos = positions.ge(first_eos)
+            cells = torch.where(at_or_after_eos, self.pad_cell_id, cells)
+            durations = torch.where(at_or_after_eos, torch.zeros_like(durations), durations)
+        return cells, durations
+
+    def _expand_predictions(
+        self,
+        current_cell: torch.Tensor,
+        remaining_steps: torch.Tensor,
+        cells: torch.Tensor,
+        durations: torch.Tensor,
+    ) -> tuple[list[list[int]], list[list[dict]]]:
         dense_predictions = []
         departure_predictions = []
-        for row in range(batch_size):
+        for row in range(current_cell.shape[0]):
             events = []
+            remain = int(min(int(remaining_steps[row].detach().cpu()), self.horizon_steps))
+            covered_steps = remain
             for cell_id, duration_bin in zip(cells[row].detach().cpu(), durations[row].detach().cpu()):
                 cell_id = int(cell_id)
+                if self.use_eos and cell_id == self.pad_cell_id:
+                    break
                 if cell_id in (self.pad_cell_id, self.mask_cell_id):
                     continue
-                events.append({"cell_id": cell_id, "dwell_steps": max(1, bin_to_duration(int(duration_bin)))})
+                duration = max(1, bin_to_duration(int(duration_bin)))
+                events.append({"cell_id": cell_id, "dwell_steps": duration})
+                covered_steps += duration
+                if self.use_eos and covered_steps >= self.horizon_steps:
+                    break
             events = merge_consecutive_events(events)
-            remain = int(min(int(remaining_steps[row].detach().cpu()), self.horizon_steps))
             dense = expand_departure_events_to_dense(
                 int(current_cell[row].detach().cpu()),
                 remain,
@@ -320,9 +494,4 @@ class EventMaskedDiffusionModel(nn.Module):
             )
             dense_predictions.append(dense)
             departure_predictions.append(events if remain < self.horizon_steps else [])
-        return {
-            "predicted_remaining_current_dwell_steps": remaining_steps.detach().cpu(),
-            "predicted_remaining_current_dwell_classes": remaining_classes.detach().cpu(),
-            "predicted_departure_events": departure_predictions,
-            "predicted_dense_cells": torch.tensor(dense_predictions, dtype=torch.long),
-        }
+        return dense_predictions, departure_predictions

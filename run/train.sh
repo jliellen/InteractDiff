@@ -6,12 +6,9 @@ DATA_DIR=${DATA_DIR:-data/full}
 OUTPUT_DIR=${OUTPUT_DIR:-outputs/interactdiff}
 DEVICE=${DEVICE:-}
 
-if [[ -z "$DEVICE" ]]; then
-  if command -v nvidia-smi >/dev/null 2>&1; then
-    DEVICE=cuda
-  else
-    DEVICE=cpu
-  fi
+device_args=()
+if [[ -n "$DEVICE" ]]; then
+  device_args=(--device "$DEVICE")
 fi
 
 HORIZON_STEPS=${HORIZON_STEPS:-36}
@@ -29,7 +26,7 @@ DIFFUSION_STEPS=${DIFFUSION_STEPS:-50}
 
 mkdir -p "$OUTPUT_DIR"
 
-$PYTHON_CMD -m interactdiff.train \
+"$PYTHON_CMD" -m interactdiff.train \
   --data-dir "$DATA_DIR" \
   --horizon-steps "$HORIZON_STEPS" \
   --future-event-slots "$FUTURE_EVENT_SLOTS" \
@@ -43,5 +40,10 @@ $PYTHON_CMD -m interactdiff.train \
   --n-heads "$N_HEADS" \
   --n-layers "$N_LAYERS" \
   --diffusion-steps "$DIFFUSION_STEPS" \
+  --train-days "${TRAIN_DAYS:-20}" \
+  --val-days "${VAL_DAYS:-5}" \
+  --heldout-agent-ratio "${HELDOUT_AGENT_RATIO:-0.2}" \
+  --agent-split-seed "${AGENT_SPLIT_SEED:-42}" \
+  --seed "${SEED:-0}" \
   --output-dir "$OUTPUT_DIR" \
-  --device "$DEVICE"
+  "${device_args[@]}"

@@ -10,7 +10,9 @@ from torch.utils.data import DataLoader, Subset
 
 from interactdiff.data.event_dataset import DEFAULT_DATA_DIR, EventTrajectoryDataset, dataset_diagnostics
 from interactdiff.data.toy_events import ToyConfig, ToyEventDataset
+from interactdiff.preprocessing.reachability import vocabulary_hash
 from interactdiff.models.interactdiff import EventMaskedDiffusionModel
+from interactdiff.utils.reproducibility import seed_everything
 
 
 def build_dataset(args, split: str = "train"):
@@ -33,6 +35,10 @@ def build_dataset(args, split: str = "train"):
         split=split,
         train_days=args.train_days,
         val_days=args.val_days,
+        heldout_agent_ratio=args.heldout_agent_ratio,
+        agent_split_seed=args.agent_split_seed,
+        test_agent_partition=args.test_agent_partition,
+        lazy_samples=getattr(args, "lazy_samples", False),
     )
 
 
@@ -92,9 +98,9 @@ def evaluate_loss(model, loader, device) -> dict:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train InteractDiff mobility model")
+    parser = argparse.ArgumentParser(description="Train event-level masked diffusion mobility model")
     parser.add_argument("--data-dir", default=str(DEFAULT_DATA_DIR))
-    parser.add_argument("--toy", action="store_true", help="Run on the small built-in toy dataset.")
+    parser.add_argument("--toy", action="store_true")
     parser.add_argument("--horizon-steps", type=int, default=10)
     parser.add_argument("--past-event-len", type=int, default=16)
     parser.add_argument("--future-event-slots", type=int, default=5)
@@ -107,8 +113,9 @@ def main() -> None:
     parser.add_argument("--lambda-remain", type=float, default=1.0)
     parser.add_argument("--no-time", action="store_true", help="Disable time-of-day and day-of-week embeddings.")
     parser.add_argument("--disable-causal-future-decoder", action="store_true")
-    parser.add_argument("--batch-size", type=int, default=128)
+    parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--epochs", type=int, default=5)
+    parser.add_argument("--log-every", type=int, default=0, help="Print training progress every N batches; 0 keeps epoch-only logging")
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--anchor-stride", type=int, default=10)
@@ -116,9 +123,15 @@ def main() -> None:
     parser.add_argument("--max-samples", type=int, default=None)
     parser.add_argument("--train-days", type=int, default=20)
     parser.add_argument("--val-days", type=int, default=5)
+    parser.add_argument("--heldout-agent-ratio", type=float, default=0.0,
+                        help="Fraction of agents reserved for heldout testing.")
+    parser.add_argument("--agent-split-seed", type=int, default=42)
+    parser.add_argument("--test-agent-partition", choices=["non_heldout", "heldout", "all"], default="heldout")
     parser.add_argument("--output-dir", default="outputs/interactdiff")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
+    seed_everything(args.seed)
 
     train_ds, val_ds = build_train_val_datasets(args)
     if len(train_ds) < 1 or len(val_ds) < 1:
@@ -140,10 +153,13 @@ def main() -> None:
         diffusion_steps=args.diffusion_steps,
         pad_cell_id=0,
         mask_cell_id=mask_cell_id,
+        mask_duration_id=9,
         lambda_dur=args.lambda_dur,
         lambda_remain=args.lambda_remain,
         use_causal_future_decoder=not args.disable_causal_future_decoder,
         use_time=not args.no_time,
+        use_eos=True,
+        sampling_strategy="confidence_unmask",
     )
     device = torch.device(args.device)
     model.to(device)
@@ -152,10 +168,17 @@ def main() -> None:
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     config = vars(args).copy()
+    if not args.toy:
+        config["vocabulary_sha256"] = vocabulary_hash(args.data_dir)
     config.update(
         {
             "num_cell_tokens": num_cell_tokens,
             "mask_cell_id": mask_cell_id,
+            "mask_duration_id": 9,
+            "num_duration_bins": 9,
+            "model_version": 2,
+            "use_eos": True,
+            "sampling_strategy": "confidence_unmask",
             "use_exact_remaining_dwell": True,
             "use_causal_future_decoder": not args.disable_causal_future_decoder,
             "use_time": not args.no_time,
@@ -167,7 +190,7 @@ def main() -> None:
     for epoch in range(1, args.epochs + 1):
         model.train()
         train_metrics = []
-        for batch in train_loader:
+        for batch_index, batch in enumerate(train_loader):
             batch = move_batch(batch, device)
             optimizer.zero_grad(set_to_none=True)
             out = model(
@@ -187,6 +210,8 @@ def main() -> None:
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
             train_metrics.append({"loss": float(out["loss"].detach().cpu()), **out["metrics"]})
+            if args.log_every and (batch_index+1) % args.log_every == 0:
+                print(f'epoch={epoch} batch={batch_index+1}/{len(train_loader)} loss={float(out["loss"].detach()):.5f}', flush=True)
         val_metrics = evaluate_loss(model, val_loader, device)
         train_avg = average_metrics(train_metrics)
         print(f"epoch={epoch} train={json.dumps(train_avg, sort_keys=True)} val={json.dumps(val_metrics, sort_keys=True)}")

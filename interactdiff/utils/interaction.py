@@ -179,13 +179,25 @@ def _merge_steps(steps: list[int]) -> list[tuple[int, int]]:
     return ranges
 
 
+def interaction_identity(event: dict, include_type: bool = True, include_cells: bool = True) -> tuple:
+    u, v = int(event['agent_u']), int(event['agent_v'])
+    cu, cv = int(event.get('cell_u', -1)), int(event.get('cell_v', -1))
+    if u > v:
+        u, v, cu, cv = v, u, cv, cu
+    key = (u, v)
+    if include_type:
+        key += (str(event.get('interaction_type', '')),)
+    if include_cells:
+        key += (cu, cv)
+    return key
+
+
 def sort_interaction_order(events: Iterable[dict]) -> List[dict]:
     return sorted(
         events,
         key=lambda e: (
             int(e["start_step"]),
             -int(e["duration_steps"]),
-            int(e["agent_u"]),
-            int(e["agent_v"]),
+            *interaction_identity(e),
         ),
     )

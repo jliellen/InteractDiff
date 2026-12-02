@@ -10,14 +10,27 @@ from torch.utils.data import DataLoader
 from interactdiff.data.event_dataset import DEFAULT_DATA_DIR, EventTrajectoryDataset
 from interactdiff.data.toy_events import ToyConfig, ToyEventDataset
 from interactdiff.models.interactdiff import EventMaskedDiffusionModel
+from interactdiff.preprocessing.reachability import vocabulary_hash
+from interactdiff.utils.agent_split import normalize_agent_split_metadata
 
 
-def load_model(checkpoint_path: str | Path, device: torch.device) -> EventMaskedDiffusionModel:
-    ckpt = torch.load(checkpoint_path, map_location=device)
-    cfg = ckpt["config"]
+def load_checkpoint(checkpoint_path: str | Path, device: torch.device, data_dir: str | Path | None = None):
+    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    cfg = normalize_agent_split_metadata(ckpt["config"])
+    if cfg.get("decoder", "diffusion") != "diffusion" or cfg.get("model_family") not in (None, "interactdiff"):
+        raise ValueError("Expected an InteractDiff diffusion checkpoint")
+    fingerprint = cfg.get("vocabulary_sha256")
+    if data_dir is not None and fingerprint is not None and vocabulary_hash(data_dir) != fingerprint:
+        raise ValueError("Checkpoint and input dataset must use the same cell vocabulary")
+    use_time = cfg.get("use_time")
+    if use_time is None:
+        use_time = any("time_of_day_embedding" in key for key in ckpt["model_state_dict"])
+    duration_embedding = ckpt["model_state_dict"]["denoiser.duration_embedding.weight"]
+    duration_input_tokens = int(duration_embedding.shape[0])
+    mask_duration_id = int(cfg.get("mask_duration_id", duration_input_tokens - 1))
     model = EventMaskedDiffusionModel(
         num_cells=int(cfg["num_cell_tokens"]),
-        num_duration_bins=9,
+        num_duration_bins=int(cfg.get("num_duration_bins", 9)),
         past_event_len=int(cfg["past_event_len"]),
         future_event_slots=int(cfg["future_event_slots"]),
         horizon_steps=int(cfg["horizon_steps"]),
@@ -28,14 +41,21 @@ def load_model(checkpoint_path: str | Path, device: torch.device) -> EventMasked
         diffusion_steps=int(cfg["diffusion_steps"]),
         pad_cell_id=0,
         mask_cell_id=int(cfg["mask_cell_id"]),
+        mask_duration_id=mask_duration_id,
         lambda_dur=float(cfg.get("lambda_dur", 1.0)),
         lambda_remain=float(cfg.get("lambda_remain", 1.0)),
         use_causal_future_decoder=bool(cfg.get("use_causal_future_decoder", False)),
-        use_time=bool(cfg.get("use_time", True)),
+        use_time=bool(use_time),
+        use_eos=bool(cfg.get("use_eos", False)),
+        sampling_strategy=str(cfg.get("sampling_strategy", "legacy_full_refine")),
     )
-    model.load_state_dict(ckpt["model_state_dict"], strict=False)
-    model.to(device)
-    return model
+    model.load_state_dict(ckpt["model_state_dict"])
+    return model.to(device), cfg
+
+
+
+def load_model(checkpoint_path: str | Path, device: torch.device) -> EventMaskedDiffusionModel:
+    return load_checkpoint(checkpoint_path, device)[0]
 
 
 def build_dataset(args, cfg):
@@ -71,9 +91,7 @@ def main() -> None:
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
     device = torch.device(args.device)
-    ckpt = torch.load(args.checkpoint, map_location=device)
-    cfg = ckpt["config"]
-    model = load_model(args.checkpoint, device)
+    model, cfg = load_checkpoint(args.checkpoint, device, None if args.toy else args.data_dir)
     dataset = build_dataset(args, cfg)
     loader = DataLoader(dataset, batch_size=args.num_samples, shuffle=False)
     batch = next(iter(loader))

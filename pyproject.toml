@@ -4,13 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "interactdiff"
-version = "0.1.0"
-description = "Event diffusion model for spatial-temporal interaction prediction"
+version = "0.2.0"
+description = "InteractDiff and InteractDiff++ for spatio-temporal interaction prediction"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "numpy<2",
     "torch>=2.0",
+    "pandas>=2.0",
+    "scipy>=1.10",
 ]
 
 [tool.setuptools.packages.find]

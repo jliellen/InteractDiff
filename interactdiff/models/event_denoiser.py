@@ -10,6 +10,7 @@ class EventDenoiser(nn.Module):
         num_cells: int,
         num_duration_bins: int,
         future_event_slots: int,
+        num_duration_input_tokens: int | None = None,
         diffusion_steps: int = 50,
         d_model: int = 256,
         n_heads: int = 4,
@@ -23,7 +24,11 @@ class EventDenoiser(nn.Module):
         self.future_event_slots = int(future_event_slots)
         self.use_causal_future_decoder = bool(use_causal_future_decoder)
         self.cell_embedding = nn.Embedding(num_cells, d_model, padding_idx=pad_cell_id)
-        self.duration_embedding = nn.Embedding(num_duration_bins, d_model, padding_idx=0)
+        self.duration_embedding = nn.Embedding(
+            int(num_duration_input_tokens or num_duration_bins),
+            d_model,
+            padding_idx=0,
+        )
         self.position_embedding = nn.Embedding(future_event_slots, d_model)
         self.diffusion_embedding = nn.Embedding(diffusion_steps + 1, d_model)
         self.history_proj = nn.Linear(d_model, d_model)

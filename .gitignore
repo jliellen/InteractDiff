@@ -9,3 +9,7 @@ outputs/
 *.log
 data/raw_run/
 data/cell_trajectories/
+
+*.egg-info/
+build/
+dist/

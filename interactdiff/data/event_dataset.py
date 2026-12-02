@@ -3,13 +3,16 @@ from __future__ import annotations
 import csv
 import gzip
 import json
+from bisect import bisect_right
 from collections import defaultdict
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional
 
 import torch
 from torch.utils.data import Dataset
 
+from interactdiff.utils.agent_split import deterministic_agent_partition, normalize_agent_split_metadata
 from interactdiff.data.event_builder import (
     build_future_events_from_anchor,
     build_past_events_from_anchor,
@@ -76,6 +79,20 @@ def load_run_sequences(
     return sequences
 
 
+class LazyEventSamples(Sequence):
+    def __init__(self, make_sample, anchors):
+        self.make_sample = make_sample
+        self.anchors = anchors
+
+    def __len__(self):
+        return len(self.anchors)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return [self.make_sample(seq, anchor) for seq, anchor in self.anchors[index]]
+        return self.make_sample(*self.anchors[index])
+
+
 class EventTrajectoryDataset(Dataset):
     def __init__(
         self,
@@ -90,6 +107,11 @@ class EventTrajectoryDataset(Dataset):
         train_days: int = 20,
         val_days: int = 5,
         steps_per_day: int = STEPS_PER_DAY,
+        heldout_agent_ratio: float = 0.0,
+        agent_split_seed: int = 42,
+        test_agent_partition: str = "heldout",
+        validation_agent_partition: str = "non_heldout",
+        lazy_samples: bool = False,
     ):
         self.data_dir = Path(data_dir)
         self.horizon_steps = int(horizon_steps)
@@ -100,33 +122,95 @@ class EventTrajectoryDataset(Dataset):
         self.train_days = int(train_days)
         self.val_days = int(val_days)
         self.steps_per_day = int(steps_per_day)
+        self.heldout_agent_ratio = float(heldout_agent_ratio)
+        self.agent_split_seed = int(agent_split_seed)
+        self.test_agent_partition = str(test_agent_partition)
+        self.validation_agent_partition = str(validation_agent_partition)
+        if self.validation_agent_partition not in {"non_heldout", "heldout"}:
+            raise ValueError("validation_agent_partition must be non_heldout or heldout")
+        if self.split == "val" and self.validation_agent_partition == "heldout" and not 0 < self.heldout_agent_ratio < 1:
+            raise ValueError("Validation with heldout agents requires a positive heldout ratio")
+        if self.test_agent_partition not in {"non_heldout", "heldout", "all"}:
+            raise ValueError("test_agent_partition must be one of non_heldout, heldout, all")
         self.vocab = read_cell_vocab(self.data_dir)
         self.pad_cell_id = int(self.vocab["pad_cell_id"])
         self.mask_cell_id = int(self.vocab["mask_cell_id"])
         self.num_cell_tokens = int(self.vocab["num_cell_tokens"])
         self.samples: List[dict] = []
-        sequences = load_run_sequences(self.data_dir, max_agents=max_agents)
-        all_samples: List[dict] = []
+        protocol_path = self.data_dir / "real_data_protocol.json"
+        self.real_data_protocol = (
+            normalize_agent_split_metadata(json.loads(protocol_path.read_text()))
+            if protocol_path.exists() else {}
+        )
+        if self.real_data_protocol.get('window_storage') == 'grid':
+            from interactdiff.data.real_grid import RealGridSamples
+            self.steps_per_day = int(self.real_data_protocol['steps_per_day'])
+            self.time_origin_step = int(self.real_data_protocol['time_origin_step'])
+            self.non_heldout_agent_ids = set(map(int,self.real_data_protocol['non_heldout_agent_ids']))
+            self.heldout_agent_ids = set(map(int,self.real_data_protocol['heldout_agent_ids']))
+            if self.non_heldout_agent_ids & self.heldout_agent_ids:raise ValueError('Real-data identity cohorts overlap')
+            self.samples = RealGridSamples(self,max_agents,max_samples)
+            return
+        sequences = load_run_sequences(self.data_dir)
+        self.time_origin_step = int(self.real_data_protocol.get("time_origin_step",
+            min((seq["start_step"] for seq in sequences.values()), default=0)))
+        self.non_heldout_agent_ids, self.heldout_agent_ids = deterministic_agent_partition(
+            (seq["agent_id"] for seq in sequences.values()),
+            heldout_ratio=self.heldout_agent_ratio,
+            seed=self.agent_split_seed,
+        )
+        if self.real_data_protocol:
+            self.non_heldout_agent_ids = set(map(int, self.real_data_protocol["non_heldout_agent_ids"]))
+            self.heldout_agent_ids = set(map(int, self.real_data_protocol["heldout_agent_ids"]))
+            if self.non_heldout_agent_ids & self.heldout_agent_ids:
+                raise ValueError("Real-data agent cohorts overlap")
+        if self.heldout_agent_ids:
+            eligible_agent_ids = self.non_heldout_agent_ids
+            if self.split == "test" and self.test_agent_partition == "heldout":
+                eligible_agent_ids = self.heldout_agent_ids
+            elif self.split == "val" and self.validation_agent_partition == "heldout":
+                eligible_agent_ids = self.heldout_agent_ids
+            elif self.split in {"test", "all"} and self.test_agent_partition == "all":
+                eligible_agent_ids = self.non_heldout_agent_ids | self.heldout_agent_ids
+            elif self.split == "all":
+                eligible_agent_ids = self.non_heldout_agent_ids | self.heldout_agent_ids
+            sequences = {
+                trajectory_id: seq
+                for trajectory_id, seq in sequences.items()
+                if int(seq["agent_id"]) in eligible_agent_ids
+            }
+        if max_agents is not None:
+            sequences = dict(list(sequences.items())[:max_agents])
+        if split not in {"train", "val", "test", "all"}:
+            raise ValueError("split must be one of train, val, test, all")
+        all_samples = []
         for seq in sequences.values():
             cells = seq["cells"]
+            # Cache the identical historical event representation once per agent.
+            # Re-scanning the full history for every anchor is quadratic in days.
+            starts = [i for i, cell in enumerate(cells) if i == 0 or cell != cells[i - 1]]
+            seq["event_starts"] = starts
+            seq["history_events"] = [
+                {"cell_id": cells[start], "dwell_steps": end - start}
+                for start, end in zip(starts, starts[1:] + [len(cells)])
+            ]
             min_anchor = 0
+            if self.real_data_protocol.get("global_anchor_alignment"):
+                min_anchor = (self.time_origin_step - seq["start_step"]) % self.anchor_stride
             max_anchor = len(cells) - self.horizon_steps - 1
-            if max_anchor <= min_anchor:
+            if max_anchor < min_anchor:
                 continue
             for anchor_idx in range(min_anchor, max_anchor + 1, self.anchor_stride):
-                all_samples.append(self._make_sample(seq, anchor_idx))
+                relative_step = seq["start_step"] + anchor_idx - self.time_origin_step
+                if not self._anchor_in_split(relative_step, split):
+                    continue
+                all_samples.append((seq, anchor_idx) if lazy_samples else self._make_sample(seq, anchor_idx))
                 if max_samples is not None and len(all_samples) >= max_samples:
                     break
             if max_samples is not None and len(all_samples) >= max_samples:
                 break
 
-        self.time_origin_step = min((int(sample["anchor_timestamp"]) for sample in all_samples), default=0)
-        if split == "all":
-            self.samples = all_samples
-        elif split in {"train", "val", "test"}:
-            self.samples = self._time_split_samples(all_samples, split)
-        else:
-            raise ValueError("split must be one of train, val, test, all")
+        self.samples = LazyEventSamples(self._make_sample, all_samples) if lazy_samples else all_samples
 
     def __len__(self) -> int:
         return len(self.samples)
@@ -135,24 +219,32 @@ class EventTrajectoryDataset(Dataset):
         return self.samples[idx]
 
     def _time_split_samples(self, samples: List[dict], split: str) -> List[dict]:
-        if not samples:
-            return []
+        return [sample for sample in samples if self._anchor_in_split(
+            int(sample["anchor_timestamp"]) - self.time_origin_step, split
+        )]
+
+    def _anchor_in_split(self, relative_step: int, split: str) -> bool:
         train_end = self.train_days * self.steps_per_day
         val_end = (self.train_days + self.val_days) * self.steps_per_day
-        selected: List[dict] = []
-        for sample in samples:
-            relative_step = int(sample["anchor_timestamp"]) - self.time_origin_step
-            if split == "train" and relative_step < train_end:
-                selected.append(sample)
-            elif split == "val" and train_end <= relative_step < val_end:
-                selected.append(sample)
-            elif split == "test" and relative_step >= val_end:
-                selected.append(sample)
-        return selected
+        target_end = relative_step + self.horizon_steps
+        if split == "train":
+            return 0 <= relative_step and target_end < train_end
+        if split == "val":
+            return train_end <= relative_step and target_end < val_end
+        if split == "test":
+            return relative_step >= val_end
+        return split == "all"
 
     def _make_sample(self, seq: dict, anchor_idx: int) -> dict:
         cells = seq["cells"]
-        past = build_past_events_from_anchor(cells, anchor_idx, self.past_event_len)
+        if "event_starts" in seq:
+            event_idx = bisect_right(seq["event_starts"], anchor_idx) - 1
+            past = {
+                "elapsed_current_dwell_steps": anchor_idx - seq["event_starts"][event_idx] + 1,
+                "past_events": seq["history_events"][max(0, event_idx - self.past_event_len):event_idx],
+            }
+        else:
+            past = build_past_events_from_anchor(cells, anchor_idx, self.past_event_len)
         future = build_future_events_from_anchor(cells, anchor_idx, self.horizon_steps)
         remain = int(future["remaining_current_dwell_steps"])
         event_cells, event_durations, event_mask = pad_or_truncate_departure_events(
@@ -164,7 +256,17 @@ class EventTrajectoryDataset(Dataset):
         past_cells, past_duration_bins = self._pad_past_events(past["past_events"])
         anchor_step = int(seq["start_step"]) + int(anchor_idx)
         timestamp = seq["timestamps"][anchor_idx] if seq["timestamps"] else ""
-        return {
+        protocol = getattr(self, 'real_data_protocol', {})
+        # Keep the original model's 288 calendar-time embeddings. A minute-grid
+        # index is converted to a five-minute time-of-day bin, never modulo 288.
+        if protocol.get('step_seconds'):
+            relative = anchor_step-self.time_origin_step
+            time_of_day = (relative*int(protocol['step_seconds'])//300) % 288
+            day_of_week = (relative//self.steps_per_day+int(protocol.get('day_of_week_offset',0))) % 7
+        else:
+            time_of_day = anchor_step % 288
+            day_of_week = (anchor_step//288+int(protocol.get('day_of_week_offset',0))) % 7
+        sample = {
             "past_event_cells": torch.tensor(past_cells, dtype=torch.long),
             "past_event_duration_bins": torch.tensor(past_duration_bins, dtype=torch.long),
             "current_cell": torch.tensor(int(future["current_cell"]), dtype=torch.long),
@@ -191,9 +293,15 @@ class EventTrajectoryDataset(Dataset):
                 list(cells[anchor_idx + 1 : anchor_idx + 1 + self.horizon_steps]),
                 dtype=torch.long,
             ),
-            "time_of_day": torch.tensor(anchor_step % 288, dtype=torch.long),
-            "day_of_week": torch.tensor((anchor_step // 288) % 7, dtype=torch.long),
+            "time_of_day": torch.tensor(time_of_day, dtype=torch.long),
+            "day_of_week": torch.tensor(day_of_week, dtype=torch.long),
         }
+        if getattr(self, "real_data_protocol", {}):
+            events = list(past["past_events"])[-self.past_event_len:]
+            sample["past_event_durations"] = torch.tensor([0] * (self.past_event_len-len(events)) +
+                [int(event["dwell_steps"]) for event in events], dtype=torch.long)
+            sample["elapsed_current_dwell_steps"] = torch.tensor(int(past["elapsed_current_dwell_steps"]), dtype=torch.long)
+        return sample
 
     def _pad_past_events(self, events: Iterable[dict]) -> tuple[list[int], list[int]]:
         events = list(events)[-self.past_event_len :]
@@ -223,11 +331,19 @@ def dataset_diagnostics(dataset: EventTrajectoryDataset) -> dict:
     dwell_values = dwell_values or [0]
     sorted_dwell = sorted(dwell_values)
     anchors = [int(sample["anchor_timestamp"]) for sample in dataset.samples]
+    sample_agent_ids = {int(sample["agent_id"]) for sample in dataset.samples}
     min_anchor = min(anchors)
     max_anchor = max(anchors)
     return {
         "num_samples": len(dataset.samples),
         "num_cell_tokens": dataset.num_cell_tokens,
+        "num_agents": len(sample_agent_ids),
+        "agent_partition": (dataset.test_agent_partition if dataset.split == "test" else
+                            dataset.validation_agent_partition if dataset.split == "val" else "non_heldout"),
+        "heldout_agent_ratio": dataset.heldout_agent_ratio,
+        "agent_split_seed": dataset.agent_split_seed,
+        "num_non_heldout_agents_total": len(dataset.non_heldout_agent_ids),
+        "num_heldout_agents_total": len(dataset.heldout_agent_ids),
         "split": dataset.split,
         "min_anchor_step": min_anchor,
         "max_anchor_step": max_anchor,
