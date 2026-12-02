@@ -1,42 +1,28 @@
-# InteractDiff and InteractDiff++
+# Deterministic and Probabilistic Spatio-Temporal Interaction Order Prediction from Human Mobility
 
 Given recent movement histories, can we predict who will meet, where and when,
 and in what order? A meeting depends on agents being near each other at the
 same time. The example shows how three routes lead to meetings at a café,
-an office, and a park.
+an office, and a park. This github repo is official implementation for paper: Deterministic and Probabilistic Spatio-Temporal Interaction Order Prediction
+from Human Mobility
 
-[![Three agents' routes and the timing of their meetings at a café, an office, and a park](images/motivation.png)](images/motivation.pdf)
+![Three agents' routes and the timing of their meetings at a café, an office, and a park](images/motivation.png)
 
 ## From trajectories to interactions
 
-**InteractDiff** predicts how long each agent will stay in its current cell
+**The InteractDiff Model: Deterministic ST-IOP** predicts how long each agent will stay in its current cell
 and uses masked diffusion to forecast future quadtree cell visits and their
 durations. It reconstructs a trajectory for each agent and detects when agents
 occupy the same or nearby cells at the same time.
 
-**InteractDiff++** uses the same trained model to generate several reachable
+![InteractDiff architecture](images/InteractDiff_architecture.png)
+
+**The InteractDiff++ Model: Probabilistic ST-IOP** uses the same trained model to generate several reachable
 trajectories per agent. It samples joint futures to estimate the chance of
 each interaction and the chance it starts before another when both occur.
 
-<details>
-<summary>Model diagrams</summary>
+![InteractDiff++ architecture](images/InteractDiff%2B%2B_architecture.png)
 
-[![InteractDiff architecture](images/InteractDiff_architecture.png)](images/InteractDiff_architecture.pdf)
-
-[![InteractDiff++ architecture](images/InteractDiff%2B%2B_architecture.png)](images/InteractDiff%2B%2B_architecture.pdf)
-
-[Prediction pipeline](images/Prediction_pipeline.pdf)
-
-</details>
-
-## Results
-
-InteractDiff improved strong and weak interaction F1 over the strongest
-baseline on all five datasets, including real taxi trajectories from Rome and
-Porto. The figure also shows trajectory and interaction-order results and the
-ATL Metro comparison with temporal link prediction methods.
-
-![InteractDiff results on five datasets and strong interaction precision, recall, and F1 on ATL Metro](images/Results.png)
 
 ## Install and try the example
 
