@@ -1,4 +1,5 @@
-# Deterministic and Probabilistic Spatio-Temporal Interaction Order Prediction from Human Mobility
+# Deterministic and Probabilistic Spatio-Temporal Interaction Order Prediction from Human Mobility [![arXiv](https://img.shields.io/badge/arXiv-2612.04908-b31b1b.svg)](https://arxiv.org/abs/2612.04908)
+
 
 Given recent movement histories, can we predict who will meet, where and when,
 and in what order? A meeting depends on agents being near each other at the
@@ -119,3 +120,17 @@ The first command creates point assignments under
 `data/cell_trajectories`. Use that data directory for evaluation and
 reachability preprocessing.
 
+
+## Citation
+
+If you find this work useful in your research, please consider citing our preprint:
+
+```bibtex
+@article{lastname2026shorttitle,
+  title   = {Deterministic and Probabilistic Spatio-Temporal Interaction Order Prediction from Human Mobility},
+  author  = {Li, Jing and Matinpour, Abed and Papagelis Manos},
+  journal = {arXiv preprint arXiv:2612.04908},
+  url     = {https://arxiv.org/abs/2612.04908} ,
+  year    = {2026}
+
+}
